@@ -320,6 +320,86 @@ func goTrampolineWrap(
 	return nil
 }
 
+// CallUnchecked invokes this function using the unchecked entry point.
+//
+// The argsAndResults slice serves as both input and output: arguments are read
+// from index 0..N and results are written starting at index 0. The length must
+// be max(len(params), len(results)) for the function's type.
+//
+// The caller is responsible for setting the correct types. No type checking is
+// performed — incorrect types may cause undefined behavior.
+func (f *Func) CallUnchecked(store Storelike, argsAndResults []ValRaw) error {
+	err := enterWasm(store, func(trap **C.wasm_trap_t) *C.wasmtime_error_t {
+		var ptr *C.wasmtime_val_raw_t
+		if len(argsAndResults) > 0 {
+			ptr = &argsAndResults[0].val
+		}
+		return C.wasmtime_func_call_unchecked(
+			store.Context(), &f.val, ptr,
+			C.size_t(len(argsAndResults)), trap,
+		)
+	})
+	runtime.KeepAlive(store)
+	runtime.KeepAlive(f)
+	runtime.KeepAlive(argsAndResults)
+	return err
+}
+
+// NewFuncUnchecked creates a new Func with the given type, using the unchecked
+// calling convention. The callback receives raw values directly without type
+// conversion, which avoids per-call allocations.
+//
+// The argsAndResults slice passed to the callback contains the arguments at
+// indices 0..N. The callback must write results starting at index 0, overwriting
+// the arguments. Its length is max(len(params), len(results)).
+func NewFuncUnchecked(
+	store Storelike,
+	ty *FuncType,
+	f func(*Caller, []ValRaw) *Trap,
+) *Func {
+	idx := insertFuncUnchecked(getDataInStore(store), f)
+	ret := C.wasmtime_func_t{}
+	C.go_func_new_unchecked(store.Context(), ty.ptr(), C.size_t(idx), &ret)
+	runtime.KeepAlive(store)
+	runtime.KeepAlive(ty)
+	return mkFunc(ret)
+}
+
+//export goTrampolineUnchecked
+func goTrampolineUnchecked(
+	callerPtr *C.wasmtime_caller_t,
+	env C.size_t,
+	argsAndResults *C.wasmtime_val_raw_t,
+	numArgsAndResults C.size_t,
+) *C.wasm_trap_t {
+	caller := &Caller{ptr: callerPtr}
+	defer func() { caller.ptr = nil }()
+	data := getDataInStore(caller)
+	entry := data.getFuncUnchecked(int(env))
+
+	raw := unsafe.Slice((*ValRaw)(unsafe.Pointer(argsAndResults)), int(numArgsAndResults))
+
+	var trap *Trap
+	var lastPanic interface{}
+	func() {
+		defer func() { lastPanic = recover() }()
+		trap = entry.callback(caller, raw)
+	}()
+	if trap == nil && lastPanic != nil {
+		data.lastPanic = lastPanic
+		trap := NewTrap("go panicked")
+		runtime.SetFinalizer(trap, nil)
+		return trap.ptr()
+	}
+	if trap != nil {
+		runtime.SetFinalizer(trap, nil)
+		ret := trap.ptr()
+		trap._ptr = nil
+		return ret
+	}
+	return nil
+}
+
 func mkFunc(val C.wasmtime_func_t) *Func {
 	return &Func{val}
 }

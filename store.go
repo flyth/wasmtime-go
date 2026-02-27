@@ -48,10 +48,11 @@ var (
 // information through invocations as well as store Go closures that have been
 // added to the store.
 type storeData struct {
-	engine    *Engine
-	funcNew   []funcNewEntry
-	funcWrap  []funcWrapEntry
-	lastPanic interface{}
+	engine         *Engine
+	funcNew        []funcNewEntry
+	funcWrap       []funcWrapEntry
+	funcUnchecked  []funcUncheckedEntry
+	lastPanic      interface{}
 
 	// arbitrary data supplied by the embedder
 	data interface{}
@@ -64,6 +65,10 @@ type funcNewEntry struct {
 
 type funcWrapEntry struct {
 	callback reflect.Value
+}
+
+type funcUncheckedEntry struct {
+	callback func(*Caller, []ValRaw) *Trap
 }
 
 // NewStore creates a new `Store` from the configuration provided in `engine`
@@ -157,11 +162,13 @@ func getDataInStore(store Storelike) *storeData {
 }
 
 var (
-	gEngineFuncLock     sync.Mutex
-	gEngineFuncNew      = make(map[int]*funcNewEntry)
-	gEngineFuncNewSlab  slab
-	gEngineFuncWrap     = make(map[int]*funcWrapEntry)
-	gEngineFuncWrapSlab slab
+	gEngineFuncLock          sync.Mutex
+	gEngineFuncNew           = make(map[int]*funcNewEntry)
+	gEngineFuncNewSlab       slab
+	gEngineFuncWrap          = make(map[int]*funcWrapEntry)
+	gEngineFuncWrapSlab      slab
+	gEngineFuncUnchecked     = make(map[int]*funcUncheckedEntry)
+	gEngineFuncUncheckedSlab slab
 )
 
 func insertFuncNew(data *storeData, ty *FuncType, callback func(*Caller, []Val) ([]Val, *Trap)) int {
@@ -245,6 +252,46 @@ func goFinalizeFuncWrap(env unsafe.Pointer) {
 	defer gEngineFuncLock.Unlock()
 	delete(gEngineFuncWrap, idx)
 	gEngineFuncWrapSlab.deallocate(idx)
+}
+
+func insertFuncUnchecked(data *storeData, callback func(*Caller, []ValRaw) *Trap) int {
+	var idx int
+	entry := funcUncheckedEntry{callback: callback}
+	if data == nil {
+		gEngineFuncLock.Lock()
+		defer gEngineFuncLock.Unlock()
+		idx = gEngineFuncUncheckedSlab.allocate()
+		gEngineFuncUnchecked[idx] = &entry
+		idx = (idx << 1)
+	} else {
+		idx = len(data.funcUnchecked)
+		data.funcUnchecked = append(data.funcUnchecked, entry)
+		idx = (idx << 1) | 1
+	}
+	return idx
+}
+
+func (data *storeData) getFuncUnchecked(idx int) *funcUncheckedEntry {
+	if idx&1 == 0 {
+		gEngineFuncLock.Lock()
+		defer gEngineFuncLock.Unlock()
+		return gEngineFuncUnchecked[idx>>1]
+	} else {
+		return &data.funcUnchecked[idx>>1]
+	}
+}
+
+//export goFinalizeFuncUnchecked
+func goFinalizeFuncUnchecked(env unsafe.Pointer) {
+	idx := int(uintptr(env))
+	if idx&1 != 0 {
+		panic("shouldn't finalize a store-local index")
+	}
+	idx = idx >> 1
+	gEngineFuncLock.Lock()
+	defer gEngineFuncLock.Unlock()
+	delete(gEngineFuncUnchecked, idx)
+	gEngineFuncUncheckedSlab.deallocate(idx)
 }
 
 // GetFuel returns the amount of fuel remaining in this store.
