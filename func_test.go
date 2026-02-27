@@ -321,6 +321,229 @@ func TestWrongArgsPanic(t *testing.T) {
 	require.Len(t, f32.Type(store).Params(), 1)
 }
 
+func TestCallUnchecked(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(func (export "add") (param i32 i32) (result i32)
+			local.get 0
+			local.get 1
+			i32.add))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{})
+	require.NoError(t, err)
+
+	add := instance.GetFunc(store, "add")
+	require.NotNil(t, add)
+
+	raw := make([]ValRaw, 2)
+	raw[0].SetI32(3)
+	raw[1].SetI32(4)
+	err = add.CallUnchecked(store, raw)
+	require.NoError(t, err)
+	require.Equal(t, int32(7), raw[0].GetI32())
+}
+
+func TestCallUncheckedNoop(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(func (export "noop")))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{})
+	require.NoError(t, err)
+
+	noop := instance.GetFunc(store, "noop")
+	require.NotNil(t, noop)
+
+	err = noop.CallUnchecked(store, nil)
+	require.NoError(t, err)
+}
+
+func TestCallUncheckedTrap(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(func (export "trap") unreachable))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{})
+	require.NoError(t, err)
+
+	f := instance.GetFunc(store, "trap")
+	require.NotNil(t, f)
+
+	err = f.CallUnchecked(store, nil)
+	require.Error(t, err)
+}
+
+func TestNewFuncUnchecked(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(import "" "add" (func $add (param i32 i32) (result i32)))
+		(func (export "call_add") (param i32 i32) (result i32)
+			local.get 0
+			local.get 1
+			call $add))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+
+	i32 := NewValType(KindI32)
+	funcTy := NewFuncType([]*ValType{i32, i32}, []*ValType{i32})
+	add := NewFuncUnchecked(store, funcTy, func(caller *Caller, args []ValRaw) *Trap {
+		a := args[0].GetI32()
+		b := args[1].GetI32()
+		args[0].SetI32(a + b)
+		return nil
+	})
+
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{add})
+	require.NoError(t, err)
+
+	callAdd := instance.GetFunc(store, "call_add")
+	require.NotNil(t, callAdd)
+
+	result, err := callAdd.Call(store, int32(10), int32(20))
+	require.NoError(t, err)
+	require.Equal(t, int32(30), result)
+}
+
+func TestNewFuncUncheckedTrap(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(import "" "f" (func $f))
+		(func (export "call") (call $f)))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+
+	funcTy := NewFuncType(nil, nil)
+	f := NewFuncUnchecked(store, funcTy, func(caller *Caller, args []ValRaw) *Trap {
+		return NewTrap("unchecked trap")
+	})
+
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{f})
+	require.NoError(t, err)
+
+	callF := instance.GetFunc(store, "call")
+	require.NotNil(t, callF)
+
+	_, err = callF.Call(store)
+	require.Error(t, err)
+	require.IsType(t, err, &Error{})
+	require.Contains(t, err.Error(), "unchecked trap")
+}
+
+func TestNewFuncUncheckedPanic(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(import "" "f" (func $f))
+		(func (export "call") (call $f)))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+
+	funcTy := NewFuncType(nil, nil)
+	f := NewFuncUnchecked(store, funcTy, func(caller *Caller, args []ValRaw) *Trap {
+		panic("unchecked panic")
+	})
+
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{f})
+	require.NoError(t, err)
+
+	callF := instance.GetFunc(store, "call")
+	require.NotNil(t, callF)
+
+	var caught interface{}
+	func() {
+		defer func() { caught = recover() }()
+		callF.Call(store)
+	}()
+	require.NotNil(t, caught)
+	require.Equal(t, "unchecked panic", caught)
+}
+
+func TestNewFuncUncheckedRoundTrip(t *testing.T) {
+	// Go → WASM → unchecked host → WASM → Go
+	wasm, err := Wat2Wasm(`(module
+		(import "" "double" (func $double (param i32) (result i32)))
+		(func (export "call_double") (param i32) (result i32)
+			local.get 0
+			call $double))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+
+	i32 := NewValType(KindI32)
+	funcTy := NewFuncType([]*ValType{i32}, []*ValType{i32})
+	double := NewFuncUnchecked(store, funcTy, func(caller *Caller, args []ValRaw) *Trap {
+		v := args[0].GetI32()
+		args[0].SetI32(v * 2)
+		return nil
+	})
+
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{double})
+	require.NoError(t, err)
+
+	callDouble := instance.GetFunc(store, "call_double")
+	require.NotNil(t, callDouble)
+
+	result, err := callDouble.Call(store, int32(21))
+	require.NoError(t, err)
+	require.Equal(t, int32(42), result)
+}
+
+func TestCallUncheckedAllTypes(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(func (export "identity_i32") (param i32) (result i32) local.get 0)
+		(func (export "identity_i64") (param i64) (result i64) local.get 0)
+		(func (export "identity_f32") (param f32) (result f32) local.get 0)
+		(func (export "identity_f64") (param f64) (result f64) local.get 0))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{})
+	require.NoError(t, err)
+
+	// i32
+	raw := make([]ValRaw, 1)
+	raw[0].SetI32(42)
+	err = instance.GetFunc(store, "identity_i32").CallUnchecked(store, raw)
+	require.NoError(t, err)
+	require.Equal(t, int32(42), raw[0].GetI32())
+
+	// i64
+	raw[0].SetI64(1234567890123)
+	err = instance.GetFunc(store, "identity_i64").CallUnchecked(store, raw)
+	require.NoError(t, err)
+	require.Equal(t, int64(1234567890123), raw[0].GetI64())
+
+	// f32
+	raw[0].SetF32(3.14)
+	err = instance.GetFunc(store, "identity_f32").CallUnchecked(store, raw)
+	require.NoError(t, err)
+	require.Equal(t, float32(3.14), raw[0].GetF32())
+
+	// f64
+	raw[0].SetF64(2.718281828459045)
+	err = instance.GetFunc(store, "identity_f64").CallUnchecked(store, raw)
+	require.NoError(t, err)
+	require.Equal(t, float64(2.718281828459045), raw[0].GetF64())
+}
+
 func assertPanic(f func()) {
 	var catch interface{}
 	func() {
