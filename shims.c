@@ -72,3 +72,24 @@ bool go_externref_new(wasmtime_context_t *cx, size_t env, wasmtime_externref_t *
   void go_##name##_##field##_set(name##_t *val, ty i) { val->of.field = i; }
 
 EACH_UNION_ACCESSOR(UNION_ACCESSOR)
+
+// Raw union accessor implementations (val->field, not val->of.field)
+#define RAW_UNION_ACCESSOR(name, field, ty) \
+  ty go_##name##_##field##_get(const name##_t *val) { return val->field; } \
+  void go_##name##_##field##_set(name##_t *val, ty i) { val->field = i; }
+EACH_RAW_UNION_ACCESSOR(RAW_UNION_ACCESSOR)
+
+static wasm_trap_t* unchecked_trampoline(
+   void *env, wasmtime_caller_t *caller,
+   wasmtime_val_raw_t *args_and_results, size_t num_args_and_results
+) {
+    return goTrampolineUnchecked(caller, (size_t) env,
+        args_and_results, num_args_and_results);
+}
+
+void go_func_new_unchecked(
+    wasmtime_context_t *store, wasm_functype_t *ty,
+    size_t env, wasmtime_func_t *ret
+) {
+    wasmtime_func_new_unchecked(store, ty, unchecked_trampoline, (void*) env, NULL, ret);
+}

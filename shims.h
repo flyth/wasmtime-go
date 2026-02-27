@@ -35,3 +35,20 @@ bool go_externref_new(wasmtime_context_t *cx, size_t env, wasmtime_externref_t *
 EACH_UNION_ACCESSOR(UNION_ACCESSOR)
 
 #undef UNION_ACCESSOR
+
+// Raw union accessors for wasmtime_val_raw_t (fields accessed directly, not via .of)
+#define EACH_RAW_UNION_ACCESSOR(name) \
+  name(wasmtime_val_raw, i32, int32_t) \
+  name(wasmtime_val_raw, i64, int64_t) \
+  name(wasmtime_val_raw, f32, float) \
+  name(wasmtime_val_raw, f64, double)
+
+#define RAW_UNION_ACCESSOR(name, field, ty) \
+  ty go_##name##_##field##_get(const name##_t *val); \
+  void go_##name##_##field##_set(name##_t *val, ty i);
+
+EACH_RAW_UNION_ACCESSOR(RAW_UNION_ACCESSOR)
+
+#undef RAW_UNION_ACCESSOR
+
+void go_func_new_unchecked(wasmtime_context_t *context, wasm_functype_t *ty, size_t env, wasmtime_func_t *ret);
