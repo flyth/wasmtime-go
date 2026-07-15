@@ -393,8 +393,12 @@ func goTrampolineUnchecked(
 	}
 	if trap != nil {
 		runtime.SetFinalizer(trap, nil)
-		ret := trap.ptr()
+		ret := trap._ptr
 		trap._ptr = nil
+		if ret == nil {
+			data.lastPanic = "cannot return trap twice"
+			return nil
+		}
 		return ret
 	}
 	return nil

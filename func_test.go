@@ -544,6 +544,50 @@ func TestCallUncheckedAllTypes(t *testing.T) {
 	require.Equal(t, float64(2.718281828459045), raw[0].GetF64())
 }
 
+func TestCallUncheckedResultBuffer(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(func (export "values") (result i32 i64)
+			i32.const 42
+			i64.const 1234))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{})
+	require.NoError(t, err)
+
+	raw := make([]ValRaw, 2)
+	err = instance.GetFunc(store, "values").CallUnchecked(store, raw)
+	require.NoError(t, err)
+	require.Equal(t, int32(42), raw[0].GetI32())
+	require.Equal(t, int64(1234), raw[1].GetI64())
+}
+
+func TestNewFuncUncheckedRejectsReusedTrap(t *testing.T) {
+	wasm, err := Wat2Wasm(`(module
+		(import "" "f" (func $f))
+		(func (export "call") (call $f)))`)
+	require.NoError(t, err)
+
+	store := NewStore(NewEngine())
+	trap := NewTrap("once")
+	f := NewFuncUnchecked(store, NewFuncType(nil, nil), func(*Caller, []ValRaw) *Trap {
+		return trap
+	})
+	module, err := NewModule(store.Engine, wasm)
+	require.NoError(t, err)
+	instance, err := NewInstance(store, module, []AsExtern{f})
+	require.NoError(t, err)
+	call := instance.GetFunc(store, "call")
+
+	_, err = call.Call(store)
+	require.Error(t, err)
+	require.PanicsWithValue(t, "cannot return trap twice", func() {
+		_, _ = call.Call(store)
+	})
+}
+
 func assertPanic(f func()) {
 	var catch interface{}
 	func() {
